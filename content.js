@@ -2,16 +2,18 @@
   "use strict";
 
   const previousHost = document.getElementById("essential-extension-root");
-  if (document.documentElement.dataset.essentialLoaded === "true" && previousHost) {
+  if (globalThis.__solverPlusAlive && document.documentElement.dataset.essentialLoaded === "true" && previousHost?.isConnected) {
     return;
   }
+  document.dispatchEvent(new CustomEvent("solver-plus:teardown"));
   previousHost?.remove();
+  globalThis.__solverPlusAlive = true;
   document.documentElement.dataset.essentialLoaded = "initializing";
 
   const state = {
     opened: true,
     busy: false,
-    answerMode: "standard",
+    answerMode: "fast",
     answerAuto: false,
     route: location.href,
     pageSignature: "",
@@ -48,8 +50,6 @@
   installPressMotion();
   const readButton = shadow.querySelector("[data-action='read']");
   const answerButton = shadow.querySelector("[data-action='answer']");
-  const answerModeControl = shadow.querySelector(".essential-answer-mode");
-  const answerModeButtons = [...shadow.querySelectorAll("[data-answer-mode]")];
   const answerAutoControl = shadow.querySelector(".essential-auto-mode");
   const answerAutoToggle = shadow.querySelector("[data-answer-auto]");
   const settingsButton = shadow.querySelector("[data-action='settings']");
@@ -63,7 +63,6 @@
 
   if (!isClassiPage()) {
     answerButton.hidden = true;
-    answerModeControl.hidden = true;
     answerAutoControl.hidden = true;
   }
 
@@ -72,7 +71,6 @@
   handle.addEventListener("pointerdown", beginDrag);
   readButton.addEventListener("click", readPage);
   answerButton.addEventListener("click", () => answerClassiQuestions());
-  answerModeButtons.forEach((button) => button.addEventListener("click", () => setAnswerMode(button.dataset.answerMode)));
   answerAutoToggle.addEventListener("change", () => setAnswerAuto(answerAutoToggle.checked));
   settingsButton.addEventListener("click", () => {
     settings.hidden = !settings.hidden;
@@ -89,10 +87,25 @@
   pageObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 
   document.documentElement.dataset.essentialLoaded = "true";
-  setInterval(() => {
+  const mountCheckTimer = setInterval(() => {
     ensureHostMounted();
     detectRouteChange();
   }, 600);
+
+  function teardown() {
+    globalThis.__solverPlusAlive = false;
+    clearInterval(mountCheckTimer);
+    clearTimeout(state.routeCheckTimer);
+    clearTimeout(state.autoAnswerTimer);
+    pageObserver.disconnect();
+    window.removeEventListener("pointermove", dragPanel);
+    window.removeEventListener("pointerup", endDrag);
+    window.removeEventListener("pointercancel", endDrag);
+    window.removeEventListener("resize", clampPanel);
+    document.removeEventListener("solver-plus:teardown", teardown);
+    host.remove();
+  }
+  document.addEventListener("solver-plus:teardown", teardown);
 
   function mountHost() {
     (document.body || document.documentElement).append(host);
@@ -103,48 +116,34 @@
   }
 
   async function restorePreferences() {
-    const stored = await browser.storage.local.get(["panelTop", "aiApiKey", "geminiApiKey", "answerMode", "answerAuto"]);
+    const stored = await browser.storage.local.get(["panelTop", "aiApiKey", "geminiApiKey", "answerAuto", "aiAnswerCache"]);
     const defaultTop = Math.max(16, (innerHeight - panel.offsetHeight) / 2);
     panel.style.top = `${clamp(stored.panelTop ?? defaultTop, 12, Math.max(12, innerHeight - 110))}px`;
     keyInput.value = stored.aiApiKey || stored.geminiApiKey || "";
-    updateAnswerMode(stored.answerMode === "fast" ? "fast" : "standard");
     updateAnswerAuto(Boolean(stored.answerAuto));
-  }
-
-  function setAnswerMode(mode) {
-    updateAnswerMode(mode);
-    void browser.storage.local.set({ answerMode: state.answerMode });
-    showStatus(state.answerMode === "fast" ? "高速モード · 1秒未満を目標" : "標準モード · 精度を優先", "neutral");
-  }
-
-  function updateAnswerMode(mode) {
-    state.answerMode = mode === "fast" ? "fast" : "standard";
-    answerModeButtons.forEach((button) => {
-      const selected = button.dataset.answerMode === state.answerMode;
-      button.setAttribute("aria-pressed", String(selected));
-      button.classList.toggle("is-selected", selected);
-    });
-    refreshAnswerModeControls();
+    if (Array.isArray(stored.aiAnswerCache)) {
+      for (const entry of stored.aiAnswerCache) {
+        if (entry?.k && entry?.v) state.aiCache.set(entry.k, entry.v);
+      }
+    }
   }
 
   function setAnswerAuto(enabled) {
     if (enabled && !state.answerAuto) state.lastAutoAnswerKey = "";
     updateAnswerAuto(enabled);
     void browser.storage.local.set({ answerAuto: state.answerAuto });
-    showStatus(state.answerAuto ? "Autoオン · 問題を検知して自動回答" : "Autoオフ · 選択中のモードを使用", "neutral");
+    showStatus(state.answerAuto ? "Autoオン · 問題を検知して自動回答" : "Autoオフ · 高速モードで待機", "neutral");
   }
 
   function updateAnswerAuto(enabled) {
     state.answerAuto = Boolean(enabled);
     answerAutoToggle.checked = state.answerAuto;
-    answerModeControl.classList.toggle("is-auto", state.answerAuto);
     refreshAnswerModeControls();
     if (state.answerAuto) scheduleAutoAnswer();
     else clearTimeout(state.autoAnswerTimer);
   }
 
   function refreshAnswerModeControls() {
-    answerModeButtons.forEach((button) => { button.disabled = state.busy || state.answerAuto; });
     answerAutoToggle.disabled = state.busy;
   }
 
@@ -309,13 +308,12 @@
 
     try {
       if (isClassiPage()) {
-        const groups = await collectAnswerTargets();
+        const groups = await collectAnswerTargets({ skipWait: true });
         if (groups.length) {
-          const effectiveAnswerMode = resolveAnswerMode(groups);
-          showStatus(`${groups.length}件を${answerModeLabel(effectiveAnswerMode)}でAI解析中…`, "working");
+          showStatus(`${groups.length}件を${answerModeLabel()}でAI解析中…`, "working");
           const result = await requestCompleteAiAnswers(groups, (missingCount) => {
             showStatus(`不足した${missingCount}件をAIが再確認中…`, "working");
-          }, effectiveAnswerMode);
+          });
           if (requestId !== state.requestId) return;
           const records = buildAnswerRecords(groups, result.parsed);
           if (!records.length && !result.missing.length) {
@@ -326,7 +324,7 @@
             .join("\n");
           renderTemplateOutput([formatAnswerTemplate(records), missingText].filter(Boolean).join("\n"));
           const usage = result.cached ? " · API消費なし" : usageLabel(result.usage);
-          showStatus(`${records.length}/${groups.length}件を読み取り · ${answerModeLabel(effectiveAnswerMode)} · ${elapsedSeconds(startedAt)}秒${usage}`, result.missing.length ? "neutral" : "success");
+          showStatus(`${records.length}/${groups.length}件を読み取り · ${answerModeLabel()} · ${elapsedSeconds(startedAt)}秒${usage}`, result.missing.length ? "neutral" : "success");
           return;
         }
       }
@@ -364,11 +362,11 @@
 
     try {
       window.scrollTo({ top: bottom, behavior: "auto" });
-      await wait(180);
+      await wait(100);
 
       for (let index = 0; index < positions.length; index += 1) {
         window.scrollTo({ top: positions[index], behavior: "auto" });
-        await wait(80);
+        await wait(40);
         const lines = visibleTextLines().filter((line) => {
           if (seen.has(line)) return false;
           seen.add(line);
@@ -382,7 +380,7 @@
     }
 
     const topDownLines = collectedPages.reverse().flat();
-    return compactText(topDownLines, 10000);
+    return compactText(topDownLines, 6500);
   }
 
   function visibleTextLines() {
@@ -429,7 +427,7 @@
     output.textContent = "問題文と回答欄を読み取っています。";
 
     try {
-      const groups = await collectAnswerTargets();
+      const groups = await collectAnswerTargets({ skipWait: !automatic });
       if (!groups.length) {
         if (automatic) {
           state.lastAutoAnswerKey = "";
@@ -441,11 +439,10 @@
       if (requestId !== state.requestId) return;
       if (state.answerAuto) state.lastAutoAnswerKey = currentAutoAnswerKey();
 
-      const effectiveAnswerMode = resolveAnswerMode(groups);
-      showStatus(`${groups.length}問を${answerModeLabel(effectiveAnswerMode)}でAI回答中…`, "working");
+      showStatus(`${groups.length}問を${answerModeLabel()}でAI回答中…`, "working");
       const result = await requestCompleteAiAnswers(groups, (missingCount) => {
         showStatus(`不足した${missingCount}件をAIが再確認中…`, "working");
-      }, effectiveAnswerMode);
+      });
       if (requestId !== state.requestId) return;
 
       const records = [];
@@ -476,7 +473,7 @@
         .join("\n");
       renderTemplateOutput([formatAnswerTemplate(records), failureText].filter(Boolean).join("\n"));
       const usage = result.cached ? " · API消費なし" : usageLabel(result.usage);
-      showStatus(`${records.length}/${groups.length}問に回答 · ${answerModeLabel(effectiveAnswerMode)} · ${elapsedSeconds(startedAt)}秒${usage}`, failures.length ? "neutral" : "success");
+      showStatus(`${records.length}/${groups.length}問に回答 · ${answerModeLabel()} · ${elapsedSeconds(startedAt)}秒${usage}`, failures.length ? "neutral" : "success");
     } catch (error) {
       output.textContent = friendlyError(error);
       showStatus("自動回答に失敗しました", "error");
@@ -485,8 +482,8 @@
     }
   }
 
-  async function collectAnswerTargets() {
-    await waitForQuestionDomStable();
+  async function collectAnswerTargets({ skipWait = false } = {}) {
+    if (!skipWait) await waitForQuestionDomStable();
     const targets = [];
     const usedControls = new Set();
     collectClassiTrainingSingleChoices(targets, usedControls);
@@ -642,11 +639,15 @@
     const containers = queryAllDocuments(".spen-ly-question-section multi-select .question-selector");
     for (const choiceContainer of containers) {
       const section = choiceContainer.closest(".spen-ly-question-section");
-      const inputs = [...choiceContainer.querySelectorAll("label.answer-selector input[type='checkbox']")]
+      let inputs = [...choiceContainer.querySelectorAll("label.answer-selector input[type='checkbox']")]
         .filter((input) => !input.disabled && !usedControls.has(input));
+      if (inputs.length < 2) {
+        inputs = [...choiceContainer.querySelectorAll("input[type='checkbox']")]
+          .filter((input) => !input.disabled && !usedControls.has(input));
+      }
       if (!section || inputs.length < 2) continue;
       const options = inputs.map((input) => {
-        const label = input.closest("label.answer-selector");
+        const label = input.closest("label.answer-selector") || findLabel(input);
         return { input, label, text: normalizeText(label?.textContent || input.value) };
       }).filter((option) => option.text);
       if (options.length < 2) continue;
@@ -805,10 +806,18 @@
     if (group.kind === "single" && indexes.length > 1) indexes.splice(1);
 
     if (group.controlType === "native-choice") {
-      for (const index of indexes) {
-        const option = group.options[index];
-        if (!option.input.checked) option.input.click();
-        highlightElement(option.label || option.input);
+      if (group.kind === "multiple") {
+        group.options.forEach((option, index) => {
+          const shouldCheck = indexes.includes(index);
+          if (Boolean(option.input.checked) !== shouldCheck) option.input.click();
+          if (shouldCheck) highlightElement(option.label || option.input);
+        });
+      } else {
+        for (const index of indexes) {
+          const option = group.options[index];
+          if (!option.input.checked) option.input.click();
+          highlightElement(option.label || option.input);
+        }
       }
     } else if (group.controlType === "native-select") {
       if (!group.control.multiple) {
@@ -824,7 +833,7 @@
       highlightElement(group.proxy || group.control);
     } else if (group.controlType === "classi-image-select") {
       group.options[indexes[0]].element.click();
-      await wait(30);
+      await wait(8);
       highlightElement(group.trigger);
     } else if (group.controlType === "custom-select") {
       await applyCustomSelect(group, indexes);
@@ -1405,22 +1414,47 @@
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  function isConnectionError(error) {
+    const message = error?.message || String(error || "");
+    return /Receiving end does not exist|Could not establish connection|Extension context invalidated|message port closed/iu.test(message);
+  }
+
+  async function sendAiMessage(mode, payload) {
+    if (!browser.runtime?.id) {
+      throw new Error("拡張機能が更新または再読み込みされました。ページを再読み込み（F5）してください。");
+    }
+    const delays = [120, 260];
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        return await browser.runtime.sendMessage({ type: "essential:ai", mode, payload });
+      } catch (error) {
+        if (!isConnectionError(error) || attempt === delays.length) throw error;
+        await wait(delays[attempt]);
+      }
+    }
+  }
+
   async function sendAiCached(mode, payload) {
     const serialized = typeof payload === "string" ? payload : JSON.stringify(payload);
     const cacheKey = `${mode}:${serialized}`;
     const cached = state.aiCache.get(cacheKey);
     if (cached) {
-      showStatus("前回と同じ内容 · API消費なし", "success");
+      showStatus("キャッシュヒット · API消費なし", "success");
       return { ...cached, cached: true };
     }
 
-    const result = await browser.runtime.sendMessage({ type: "essential:ai", mode, payload });
+    const result = await sendAiMessage(mode, payload);
     state.aiCache.set(cacheKey, result);
-    if (state.aiCache.size > 6) state.aiCache.delete(state.aiCache.keys().next().value);
+    if (state.aiCache.size > 20) state.aiCache.delete(state.aiCache.keys().next().value);
+    const persisted = [...state.aiCache.entries()]
+      .filter(([, value]) => typeof value?.text === "string" && value.text.length <= 6000)
+      .slice(-20)
+      .map(([k, v]) => ({ k, v: { text: v.text, usage: v.usage } }));
+    Promise.resolve(browser.storage.local.set({ aiAnswerCache: persisted })).catch(() => {});
     return { ...result, cached: false };
   }
 
-  async function requestCompleteAiAnswers(groups, onRetry, answerMode = state.answerMode) {
+  async function requestCompleteAiAnswers(groups, onRetry) {
     const answersByIndex = new Map();
     let usage = { input: 0, output: 0 };
     let cached = true;
@@ -1442,7 +1476,7 @@
     };
 
     try {
-      mergeResult(await sendAiCached("classi-answer", buildAnswerPayload(groups, answerMode)));
+      mergeResult(await sendAiCached("classi-answer", buildAnswerPayload(groups)));
     } catch (error) {
       if (!/回答形式|JSON|Unexpected end|position/iu.test(error?.message || "")) throw error;
     }
@@ -1454,7 +1488,7 @@
         const originalIndexes = missing.slice(offset, offset + batchSize);
         const retryGroups = originalIndexes.map((index) => groups[index]);
         try {
-          mergeResult(await sendAiCached("classi-answer", buildAnswerPayload(retryGroups, answerMode)), originalIndexes);
+          mergeResult(await sendAiCached("classi-answer", buildAnswerPayload(retryGroups)), originalIndexes);
         } catch (error) {
           if (!/回答形式|JSON|Unexpected end|position/iu.test(error?.message || "")) throw error;
         }
@@ -1481,44 +1515,59 @@
     return group?.question.match(/(?:設問|問)\s*(\d+)/u)?.[1] || String(fallbackIndex + 1);
   }
 
-  function buildAnswerPayload(groups, answerMode = "standard") {
-    const questions = groups.map((group, q) => ({
-      q,
-      n: group.question.match(/(?:設問|問)\s*(\d+)/u)?.[1] || String(q + 1),
-      k: group.kind === "single" ? "s" : group.kind === "multiple" ? "m" : "t",
-      p: compactQuestionForAi(group.question),
-      o: (group.options || []).map((option) => compactOptionForAi(option.text)),
-      b: group.marker || ""
-    }));
+  function buildAnswerPayload(groups) {
+    const seenOptionKey = new Map();
+    const questions = groups.map((group, q) => {
+      const options = (group.options || []).map((option) => compactOptionForAi(option.text));
+      const item = {
+        q,
+        n: group.question.match(/(?:設問|問)\s*(\d+)/u)?.[1] || String(q + 1),
+        k: group.kind === "single" ? "s" : group.kind === "multiple" ? "m" : "t",
+        p: compactQuestionForAi(group.question)
+      };
+      if (options.length) {
+        const optionKey = JSON.stringify(options);
+        if (seenOptionKey.has(optionKey)) item.ro = seenOptionKey.get(optionKey);
+        else {
+          seenOptionKey.set(optionKey, q);
+          item.o = options;
+        }
+      }
+      if (group.marker) item.b = group.marker;
+      return item;
+    });
 
     const fragments = questions.map((item) => splitQuestionFragments(item.p));
     const common = questions.length > 1
-      ? fragments[0].filter((fragment) => fragment.length >= 12
+      ? fragments[0].filter((fragment) => fragment.length >= 10
         && !/^(?:設問|問)\s*\d+/u.test(fragment)
         && fragments.every((list) => list.includes(fragment)))
       : [];
-    const commonContext = [...new Set(common)].join(" ").slice(0, 600);
+    const commonContext = [...new Set(common)].join(" ").slice(0, 420);
 
     if (commonContext) {
       for (const question of questions) {
         for (const fragment of common) question.p = normalizeText(question.p.replace(fragment, " "));
       }
     }
-    return { m: answerMode === "fast" ? "f" : "s", c: commonContext, q: questions };
+    const payload = { m: "f", q: questions };
+    if (commonContext) payload.c = commonContext;
+    return payload;
   }
 
   function splitQuestionFragments(value) {
-    return normalizeText(value).split(/(?<=[。！？!?])\s+|(?=(?:設問|問)\s*\d+)/u).map(normalizeText).filter(Boolean);
+    return normalizeText(value).split(/(?<=[。！？!?])\s+|(?=(?:設問|(?<!設)問)\s*\d+)/u).map(normalizeText).filter(Boolean);
   }
 
   function compactQuestionForAi(value) {
     const text = normalizeText(value)
-      .replace(/(?:選択してください|入力してください|回答してください)[。.]?/gu, " ")
-      .replace(/(?:ファイルを添付する|添付ファイル|解答欄)/gu, " ");
+      .replace(/(?:選択してください|入力してください|回答してください|選んでください)[。.]?/gu, " ")
+      .replace(/(?:ファイルを添付する|添付ファイル|解答欄|（必須）|\(必須\))/gu, " ")
+      .replace(/(?:配点\s*[:：]?\s*\d+\s*点|\[\s*\d+\s*点\s*\])/gu, " ");
     const parts = splitQuestionFragments(text);
     const unique = [...new Set(parts)].join(" ");
-    if (unique.length <= 900) return unique;
-    return `${unique.slice(0, 260)} … ${unique.slice(-620)}`;
+    if (unique.length <= 750) return unique;
+    return `${unique.slice(0, 220)} … ${unique.slice(-510)}`;
   }
 
   function compactOptionForAi(value) {
@@ -1531,17 +1580,8 @@
     return ` · 入力${usage.input.toLocaleString()} / 出力${usage.output.toLocaleString()} token`;
   }
 
-  function resolveAnswerMode(groups) {
-    if (!state.answerAuto) return state.answerMode;
-    if (groups.length !== 1 || groups[0]?.kind !== "single") return "standard";
-    const question = normalizeText(groups[0]?.question);
-    const needsAccuracy = /挿入|位置|並べ替え|並び替え|語順|記述|説明|理由|証明|計算|英作文|すべて選/u.test(question);
-    return needsAccuracy ? "standard" : "fast";
-  }
-
-  function answerModeLabel(mode = state.answerMode) {
-    const label = mode === "fast" ? "高速" : "標準";
-    return state.answerAuto ? `Auto→${label}` : label;
+  function answerModeLabel() {
+    return state.answerAuto ? "Auto·高速" : "高速";
   }
 
   function elapsedSeconds(startedAt) {
@@ -1657,6 +1697,9 @@
 
   function friendlyError(error) {
     const message = error?.message || String(error);
+    if (isConnectionError(error)) {
+      return `拡張機能との接続が切れました。\nアドオンを更新した直後の場合は、このページを再読み込み（F5）してからもう一度お試しください。\n\n(${message})`;
+    }
     if (/API key|APIキー|401|403/iu.test(message)) {
       settings.hidden = false;
       return `APIキーを確認してください。\n\n${message}`;
@@ -1683,207 +1726,560 @@
           <svg class="essential-chevron" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M14.5 6.5 9 12l5.5 5.5" />
           </svg>
-          <span class="essential-grip" aria-hidden="true"></span>
         </button>
         <section class="essential-card">
           <header class="essential-header">
-            <span class="essential-orb" aria-hidden="true"><img src="${browser.runtime.getURL("icons/essential.png")}" alt=""></span>
-            <span><strong>Solver Plus</strong><small>AI page guide <em data-version></em></small></span>
-            <button class="essential-icon-button" data-action="settings" aria-label="API設定">
+            <span class="essential-orb" aria-hidden="true"><img src="${browser.runtime.getURL("icons/solver-plus.png")}" alt=""></span>
+            <div class="essential-brand">
+              <strong>Solver Plus</strong>
+              <em data-version></em>
+            </div>
+            <button class="essential-icon-button" data-action="settings" aria-label="API設定" title="API設定">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.37a1.7 1.7 0 0 0-1 .63 1.7 1.7 0 0 0-.34 1.03V21h-4v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.23 15a1.7 1.7 0 0 0-.63-1 1.7 1.7 0 0 0-1.03-.34H2.5v-4h.09A1.7 1.7 0 0 0 4.1 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 8.5 4.23a1.7 1.7 0 0 0 1-.63 1.7 1.7 0 0 0 .34-1.03V2.5h4v.09A1.7 1.7 0 0 0 14.9 4.1a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.27 8.5a1.7 1.7 0 0 0 .63 1 1.7 1.7 0 0 0 1.03.34H21v4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
             </button>
           </header>
           <div class="essential-settings" hidden>
-            <label>AI APIキー<input class="essential-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="AI APIキーを入力"></label>
+            <label>AI APIキー<input class="essential-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="AIza..."></label>
             <button data-action="save-key">この端末に保存</button>
-            <small>Gemini対応。キーはFirefoxの拡張機能ストレージ内だけに保存されます。</small>
+            <small>Gemini対応。キーはこの端末の拡張機能ストレージ内にのみ保存されます。</small>
           </div>
           <div class="essential-actions">
-            <button class="essential-primary" data-action="read">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v16H6.5A2.5 2.5 0 0 0 4 21.5v-16ZM20 5.5A2.5 2.5 0 0 0 17.5 3H13v16h4.5a2.5 2.5 0 0 1 2.5 2.5v-16Z"/></svg>
-              <span>読み取り</span>
-            </button>
-            <div class="essential-answer-mode" role="group" aria-label="AI回答モード">
-              <button type="button" data-answer-mode="standard" aria-pressed="true"><span>標準</span><small>正答率80%</small></button>
-              <button type="button" data-answer-mode="fast" aria-pressed="false"><span>高速</span><small>正答率60%</small></button>
+            <div class="essential-action-row">
+              <button class="essential-secondary" data-action="read">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v16H6.5A2.5 2.5 0 0 0 4 21.5v-16ZM20 5.5A2.5 2.5 0 0 0 17.5 3H13v16h4.5a2.5 2.5 0 0 1 2.5 2.5v-16Z"/></svg>
+                <span>読み取り</span>
+              </button>
+              <button class="essential-primary" data-action="answer">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                <span>Classi AI自動回答</span>
+              </button>
             </div>
-            <label class="essential-auto-mode"><input type="checkbox" data-answer-auto><span><strong>Auto</strong><small>問題を検知して自動回答</small></span></label>
-            <button class="essential-secondary" data-action="answer">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
-              <span>Classi AI自動回答</span>
-            </button>
+            <label class="essential-auto-mode">
+              <span class="essential-auto-label"><strong>Auto</strong><small>自動回答</small></span>
+              <input type="checkbox" data-answer-auto>
+              <span class="essential-switch" aria-hidden="true"></span>
+            </label>
           </div>
           <div class="essential-status" data-kind="neutral">準備できました</div>
-          <article class="essential-output" aria-live="polite">「読み取り」を押すと、このページ全体をAIが短く解説します。</article>
-          <footer><i class="essential-lock" aria-hidden="true"></i><span>ページ本文のみを送信</span><strong>by 右クリック</strong></footer>
+          <article class="essential-output" aria-live="polite">解説や自動回答の結果がここに表示されます</article>
+          <footer>
+            <span class="essential-privacy">
+              <svg class="essential-lock" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              <span>ページ本文のみを送信</span>
+            </span>
+            <strong>by 右クリック</strong>
+          </footer>
         </section>
       </aside>`;
   }
 
   function styles() {
     return `<style>
-      :host { all: initial; color-scheme: light dark; }
-      * { box-sizing: border-box; }
-      button, input { font: inherit; }
-      .essential-panel {
-        position: fixed; right: 0; top: 20vh; width: 354px; display: flex; align-items: center;
-        pointer-events: auto; transform: translateX(0); transition: transform .48s cubic-bezier(.2,.8,.2,1);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Hiragino Sans", "Yu Gothic UI", sans-serif;
-        color: #17202c; filter: drop-shadow(0 18px 42px rgba(15,23,42,.18));
-      }
-      .essential-panel.is-closed { transform: translateX(326px); }
-      .essential-panel.is-closed .essential-chevron { transform: rotate(180deg); }
-      .essential-handle {
-        position: relative; z-index: 2; width: 34px; height: 72px; flex: 0 0 34px; border: 1px solid rgba(255,255,255,.7);
-        border-right: 0; border-radius: 18px 0 0 18px; background: rgba(246,249,255,.78); color: #445168;
-        backdrop-filter: blur(24px) saturate(175%); -moz-backdrop-filter: blur(24px) saturate(175%);
-        box-shadow: -8px 9px 24px rgba(39,55,88,.12), inset 0 1px rgba(255,255,255,.9);
-        cursor: ns-resize; display: grid; place-items: center; padding: 0; touch-action: none;
-      }
-      .essential-handle:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid rgba(63,132,255,.35); outline-offset: 2px; }
-      .essential-chevron { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; transition: transform .45s cubic-bezier(.2,.8,.2,1); }
-      .essential-grip { position:absolute; left:4px; width:3px; height:20px; border-radius:3px; background:linear-gradient(#c4cbda 0 25%,transparent 25% 38%,#c4cbda 38% 62%,transparent 62% 75%,#c4cbda 75%); opacity:.6; }
-      .essential-card {
-        width: 320px; max-height: min(620px, calc(100vh - 24px)); overflow: hidden; border: 1px solid rgba(255,255,255,.78);
-        border-radius: 24px 0 0 24px; background: linear-gradient(145deg,rgba(255,255,255,.9),rgba(242,247,255,.78));
-        backdrop-filter: blur(30px) saturate(180%); -moz-backdrop-filter: blur(30px) saturate(180%);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.95), inset 1px 0 0 rgba(255,255,255,.7); display: flex; flex-direction: column;
-      }
-      .essential-header { display:flex; align-items:center; gap:10px; padding:18px 18px 12px; }
-      .essential-header > span:nth-child(2) { display:grid; line-height:1.05; }
-      .essential-header strong { font-size:17px; letter-spacing:-.02em; font-weight:700; }
-      .essential-header small { margin-top:5px; color:#748094; font-size:10px; letter-spacing:.08em; text-transform:uppercase; }
-      .essential-header small em { margin-left:4px; padding:2px 5px; border-radius:6px; background:rgba(105,117,151,.1); color:#69758b; font-size:8px; font-style:normal; letter-spacing:.03em; vertical-align:1px; }
-      .essential-orb { width:34px; height:34px; border-radius:11px; display:grid; place-items:center; overflow:hidden; background:radial-gradient(circle at 30% 20%,#fff 0 5%,#95d7ff 21%,#818cff 53%,#b76eff 82%,#7b54e9); box-shadow:0 7px 18px rgba(100,105,235,.28), inset 0 1px 4px rgba(255,255,255,.8); }
-      .essential-orb i { width:15px; height:15px; border:2px solid rgba(255,255,255,.92); border-radius:50%; animation: essential-orbit 3.2s ease-in-out infinite; }
-      @keyframes essential-orbit { 0%,100%{transform:scale(.72);opacity:.68} 50%{transform:scale(1.12);opacity:1} }
-      .essential-icon-button { margin-left:auto; width:32px; height:32px; border:0; border-radius:10px; background:rgba(112,125,149,.08); color:#657186; cursor:pointer; display:grid; place-items:center; transition:.2s ease; }
-      .essential-icon-button:hover { background:rgba(84,104,139,.14); transform:rotate(12deg); }
-      .essential-icon-button svg { width:17px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
-      .essential-settings { margin:0 14px 12px; padding:13px; border-radius:16px; background:rgba(221,230,246,.52); border:1px solid rgba(255,255,255,.82); animation:essential-sheet .25s ease-out; }
-      @keyframes essential-sheet { from{opacity:0;transform:translateY(-7px)} }
-      .essential-settings label { display:grid; gap:6px; color:#4c586b; font-size:11px; font-weight:650; }
-      .essential-key-input { width:100%; border:1px solid rgba(111,127,156,.22); border-radius:10px; padding:9px 10px; background:rgba(255,255,255,.78); color:#182132; font-size:12px; }
-      .essential-settings button { margin-top:8px; width:100%; border:0; border-radius:10px; padding:8px; color:white; background:#6877e8; cursor:pointer; font-size:12px; font-weight:650; }
-      .essential-settings small { display:block; margin-top:7px; color:#788397; font-size:9px; line-height:1.45; }
-      .essential-actions { display:grid; grid-template-columns:1fr; gap:8px; padding:2px 14px 12px; }
-      .essential-actions button { min-height:42px; border-radius:13px; display:flex; align-items:center; justify-content:center; gap:8px; cursor:pointer; font-size:13px; font-weight:680; transition:transform .18s ease, box-shadow .18s ease, filter .18s ease; }
-      .essential-actions button:hover:not(:disabled) { transform:translateY(-1px); filter:brightness(1.03); }
-      .essential-actions button:active:not(:disabled) { transform:scale(.975); }
-      .essential-actions button:disabled { opacity:.58; cursor:wait; }
-      .essential-actions svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
-      .essential-primary { border:0; color:white; background:linear-gradient(115deg,#576fea,#8d68ee); box-shadow:0 8px 18px rgba(96,87,222,.24), inset 0 1px rgba(255,255,255,.28); }
-      .essential-secondary { border:1px solid rgba(102,118,149,.15); color:#4e5a72; background:rgba(255,255,255,.65); box-shadow:inset 0 1px rgba(255,255,255,.8); }
-      .essential-answer-mode { display:grid; grid-template-columns:1fr 1fr; gap:3px; padding:3px; border:1px solid rgba(108,123,151,.14); border-radius:13px; background:rgba(211,221,238,.4); box-shadow:inset 0 1px 3px rgba(52,66,94,.06); }
-      .essential-answer-mode button { min-height:34px; border:0; border-radius:10px; color:#748094; background:transparent; box-shadow:none; display:grid; align-content:center; gap:1px; line-height:1.05; }
-      .essential-answer-mode button small { font-size:8px; font-weight:600; opacity:.72; }
-      .essential-answer-mode button.is-selected { color:#5261d4; background:rgba(255,255,255,.82); box-shadow:0 3px 10px rgba(55,69,110,.11),inset 0 1px rgba(255,255,255,.95); animation:essential-mode-pop .22s ease-out; }
-      .essential-answer-mode.is-auto button { opacity:.52; }
-      .essential-auto-mode { display:flex; align-items:center; gap:9px; padding:7px 10px; border:1px solid rgba(108,123,151,.12); border-radius:12px; color:#59667b; background:rgba(255,255,255,.38); cursor:pointer; transition:background .2s ease,transform .2s ease; }
-      .essential-auto-mode:hover { background:rgba(255,255,255,.62); transform:translateY(-1px); }
-      .essential-auto-mode input { width:16px; height:16px; margin:0; accent-color:#6877e8; cursor:pointer; }
-      .essential-auto-mode input:disabled { cursor:wait; }
-      .essential-auto-mode span { display:grid; gap:2px; line-height:1; }
-      .essential-auto-mode strong { font-size:11px; font-weight:750; }
-      .essential-auto-mode small { color:#8490a3; font-size:8px; font-weight:600; }
-      .essential-auto-mode:has(input:checked) { color:#5261d4; border-color:rgba(104,119,225,.28); background:rgba(225,229,255,.64); box-shadow:0 4px 12px rgba(75,88,174,.1); }
-      @keyframes essential-mode-pop { from{transform:scale(.94);opacity:.65} }
-      .essential-status { margin:0 17px 9px; color:#728096; font-size:10px; display:flex; align-items:center; gap:7px; }
-      .essential-status::before { content:""; width:6px; height:6px; border-radius:50%; background:#9aa5b7; box-shadow:0 0 0 3px rgba(154,165,183,.12); }
-      .essential-status[data-kind="success"]::before { background:#36b984; box-shadow:0 0 0 3px rgba(54,185,132,.14); }
-      .essential-status[data-kind="error"]::before { background:#ef6a6a; box-shadow:0 0 0 3px rgba(239,106,106,.14); }
-      .essential-status[data-kind="working"]::before { background:#6e7ff0; box-shadow:0 0 0 3px rgba(110,127,240,.15); animation:essential-pulse 1s ease-in-out infinite; }
-      @keyframes essential-pulse { 50%{transform:scale(1.55);opacity:.55} }
-      .essential-output { margin:0 14px; padding:15px; min-height:132px; max-height:310px; overflow:auto; border-radius:17px; border:1px solid rgba(255,255,255,.85); background:rgba(255,255,255,.54); color:#344054; font-size:12.5px; line-height:1.75; white-space:pre-wrap; scrollbar-width:thin; scrollbar-color:#c7cede transparent; box-shadow:inset 0 1px 8px rgba(65,83,117,.035); }
-      .essential-answer-line strong { color:#5967d9; font-weight:800; }
-      .is-busy .essential-output { animation:essential-breathe 1.8s ease-in-out infinite; }
-      @keyframes essential-breathe { 50%{background:rgba(240,244,255,.84)} }
-      footer { display:flex; align-items:center; gap:7px; padding:11px 17px 14px; color:#8b94a5; font-size:9px; }
-      footer .essential-lock { width:12px; height:8px; flex:0 0 12px; border:1.5px solid #8793a7; border-radius:2px; position:relative; }
-      footer .essential-lock::before { content:""; position:absolute; width:6px; height:5px; border:1.5px solid #8793a7; border-bottom:0; border-radius:6px 6px 0 0; left:1.5px; top:-6px; }
-      footer strong { margin-left:auto; color:#737f94; font-size:9px; font-weight:650; letter-spacing:.02em; white-space:nowrap; }
-      [data-essential-picked="true"] { outline:2px solid rgba(103,117,235,.55)!important; outline-offset:3px!important; border-radius:7px!important; transition:outline-color .3s ease!important; }
-      @media (prefers-color-scheme: dark) {
-        .essential-panel { color:#f2f5fa; }
-        .essential-card { background:linear-gradient(145deg,rgba(36,42,54,.94),rgba(26,31,43,.88)); border-color:rgba(255,255,255,.14); }
-        .essential-handle { background:rgba(39,45,59,.9); border-color:rgba(255,255,255,.15); color:#c6cfdf; }
-        .essential-header small,.essential-status,footer { color:#9ba7bb; }
-        .essential-settings { background:rgba(14,19,29,.48); border-color:rgba(255,255,255,.1); }
-        .essential-settings label,.essential-secondary { color:#ced6e5; }
-        .essential-key-input,.essential-secondary,.essential-output { color:#e9edf5; background:rgba(15,20,30,.52); border-color:rgba(255,255,255,.1); }
-        .essential-answer-mode { background:rgba(12,17,27,.45); border-color:rgba(255,255,255,.09); }
-        .essential-answer-mode button { color:#98a5ba; }
-        .essential-answer-mode button.is-selected { color:#c4caff; background:rgba(91,104,170,.3); box-shadow:0 3px 12px rgba(0,0,0,.16),inset 0 1px rgba(255,255,255,.08); }
-        .essential-auto-mode { color:#c6cede; background:rgba(15,20,30,.42); border-color:rgba(255,255,255,.08); }
-        .essential-auto-mode:has(input:checked) { color:#c4caff; background:rgba(91,104,170,.24); border-color:rgba(170,179,255,.2); }
-        .essential-output { color:#dbe2ee; }
-        .essential-answer-line strong { color:#b4bcff; }
-      }
-      /* ガラス操作面と読みやすい本文面の共通トークン。 */
       :host {
-        --glass:rgba(249,250,253,.62); --glass-edge:rgba(119,130,151,.22); --glass-blur:28px;
-        --surface:rgba(255,255,255,.91); --ink:#202a3a; --muted:#566277; --accent:#4965cb;
-        --control:rgba(255,255,255,.48); --selected:rgba(255,255,255,.9);
-        --radius:24px; --control-radius:14px; --text-scale:1;
-        --ambient-shadow:0 12px 34px rgba(19,40,30,.15);
+        all: initial;
+        color-scheme: light dark;
+        --glass: rgba(249, 250, 249, 0.80);
+        --glass-edge: rgba(20, 32, 24, 0.12);
+        --glass-highlight: rgba(255, 255, 255, 0.78);
+        --glass-blur: 24px;
+        --surface: rgba(255, 255, 255, 0.95);
+        --control: rgba(20, 32, 24, 0.05);
+        --control-hover: rgba(20, 32, 24, 0.09);
+        --selected: #ffffff;
+        --ink: #171514;
+        --secondary: #4a4340;
+        --muted: #5e5552;
+        --accent: #bf3f22;
+        --accent-ink: #9e3118;
+        --accent-soft: rgba(191, 63, 34, 0.10);
+        --success: #16a34a;
+        --error: #dc2626;
+        --radius: 20px;
+        --card-radius: 12px;
+        --control-radius: 10px;
+        --text-scale: 1;
+        --ambient-shadow: 0 14px 36px rgba(15, 24, 19, 0.14), 0 2px 8px rgba(15, 24, 19, 0.06);
       }
-      [hidden] { display:none!important; }
-      .essential-panel { --panel-x:0px; --panel-y:0px; --open-progress:1; width:min(386px,calc(100vw - 8px)); right:8px; transform:translate3d(var(--panel-x),var(--panel-y),0); transition:none; filter:none; color:var(--ink); }
-      .essential-panel.is-closed { transform:translate3d(var(--panel-x),var(--panel-y),0); }
-      .essential-card { position:relative; isolation:isolate; width:calc(100% - 34px); max-height:calc(100dvh - 24px); border-radius:var(--radius); border:1px solid var(--glass-edge); background:linear-gradient(135deg,rgba(255,255,255,.14),transparent 45%),var(--glass); backdrop-filter:blur(var(--glass-blur)) saturate(145%); box-shadow:var(--ambient-shadow),inset 0 1px rgba(255,255,255,.55),inset 1px 0 rgba(255,255,255,.18); }
-      .essential-handle { border:1px solid var(--glass-edge); border-right:0; border-radius:16px 0 0 16px; height:66px; color:var(--muted); background:var(--glass); backdrop-filter:blur(12px); box-shadow:-5px 8px 18px rgba(19,40,30,.08); cursor:grab; }
-      .essential-handle:active { cursor:grabbing; }
-      .essential-chevron { transform:rotate(calc((1 - var(--open-progress)) * 180deg)); transition:none; }
-      .essential-panel.is-closed .essential-chevron { transform:rotate(calc((1 - var(--open-progress)) * 180deg)); }
-      .essential-header { padding:20px 20px 16px; gap:12px; }
-      .essential-header strong { font-size:18px; font-weight:700; letter-spacing:-.035em; }
-      .essential-header small { font-size:9px; letter-spacing:.09em; color:var(--muted); }
-      .essential-header small em { color:var(--muted); background:rgba(85,113,97,.08); }
-      .essential-orb { width:40px; height:40px; flex:0 0 40px; border-radius:12px; background:transparent; box-shadow:0 3px 8px rgba(49,77,24,.13); }
-      .essential-orb img { display:block; width:40px; height:40px; min-width:40px; min-height:40px; object-fit:contain; border:0; border-radius:11px; }
-      .essential-icon-button { color:var(--muted); background:var(--control); border:1px solid var(--glass-edge); border-radius:12px; }
-      .essential-icon-button:hover { transform:none; background:var(--selected); }
-      .essential-settings { background:var(--surface); border:1px solid var(--glass-edge); border-radius:18px; animation:none; }
-      .essential-settings label { color:var(--ink); }
-      .essential-settings small { color:var(--muted); font-size:10px; }
-      .essential-settings button { background:var(--accent); }
-      .essential-key-input { color:var(--ink); background:var(--control); border-color:var(--glass-edge); }
-      .essential-actions { padding:0 18px 14px; gap:9px; }
-      .essential-actions button { min-height:44px; border-radius:var(--control-radius); transition:background .15s,box-shadow .15s; }
-      button { position:relative; touch-action:manipulation; transform-origin:var(--touch-x,50%) var(--touch-y,50%); }
-      button::after { content:""; position:absolute; inset:0; border-radius:inherit; pointer-events:none; opacity:0; background:radial-gradient(circle at var(--touch-x,50%) var(--touch-y,50%),rgba(255,255,255,.28),transparent 70%); }
-      button.is-pressed::after { opacity:1; }
-      .essential-actions button:hover:not(:disabled),.essential-actions button:active:not(:disabled) { transform:none; filter:none; }
-      .essential-primary { color:#fff; background:linear-gradient(120deg,#526dd1,#6b70cc); box-shadow:0 5px 12px rgba(61,76,148,.16),inset 0 1px rgba(255,255,255,.2); }
-      .essential-secondary { background:var(--control); color:var(--ink); border-color:var(--glass-edge); box-shadow:inset 0 1px rgba(255,255,255,.3); }
-      .essential-answer-mode { padding:4px; border-radius:16px; border:1px solid var(--glass-edge); background:rgba(90,104,133,.065); box-shadow:none; }
-      .essential-answer-mode button { min-height:40px; color:var(--muted); background:transparent; }
-      .essential-answer-mode button small { font-size:10px; opacity:1; }
-      .essential-answer-mode button.is-selected { color:var(--accent); background:var(--selected); box-shadow:0 2px 6px rgba(22,49,34,.08); animation:none; }
-      .essential-auto-mode { padding:11px 12px; color:var(--ink); background:var(--control); border-color:var(--glass-edge); }
-      .essential-auto-mode:hover { transform:none; background:var(--selected); }
-      .essential-auto-mode:has(input:checked) { color:var(--accent); border-color:var(--glass-edge); background:var(--selected); box-shadow:none; }
-      .essential-auto-mode input { accent-color:var(--accent); }
-      .essential-auto-mode strong { font-size:12px; }
-      .essential-auto-mode small { font-size:10px; color:var(--muted); }
-      .essential-status { font-size:11px; line-height:1.5; color:var(--muted); margin:0 20px 10px; min-height:17px; }
-      .essential-status::before { flex:0 0 6px; }
-      .essential-status[data-kind="working"]::before { background:var(--accent); box-shadow:0 0 0 3px rgba(52,116,91,.12); }
-      .essential-output { margin:0 18px; padding:17px; min-height:120px; flex:1 1 auto; font-size:calc(13px * var(--text-scale)); color:var(--ink); line-height:1.8; background:var(--surface); border:1px solid var(--glass-edge); border-radius:18px; box-shadow:none; overflow-wrap:anywhere; }
-      .essential-answer-line strong { color:var(--accent); }
-      .is-busy .essential-output { animation:none; }
-      footer { color:var(--muted); padding:15px 20px 17px; font-size:10px; }
-      footer strong { color:var(--muted); }
+      * { box-sizing: border-box; }
+      *::selection { background: var(--accent-soft); color: var(--ink); }
+      button, input { font: inherit; }
+      [hidden] { display: none !important; }
+
+      .essential-panel {
+        --panel-x: 0px;
+        --panel-y: 0px;
+        --open-progress: 1;
+        position: fixed;
+        right: 8px;
+        top: 20vh;
+        width: min(376px, calc(100vw - 12px));
+        display: flex;
+        align-items: center;
+        pointer-events: auto;
+        transform: translate3d(var(--panel-x), var(--panel-y), 0);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Yu Gothic UI", sans-serif;
+        color: var(--ink);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .essential-handle {
+        position: relative;
+        z-index: 2;
+        width: 30px;
+        height: 60px;
+        flex: 0 0 30px;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        border: 1px solid var(--glass-edge);
+        border-right: 0;
+        border-radius: 14px 0 0 14px;
+        background: var(--glass);
+        color: var(--muted);
+        backdrop-filter: blur(16px) saturate(150%);
+        -moz-backdrop-filter: blur(16px) saturate(150%);
+        box-shadow: -6px 8px 20px rgba(15, 24, 19, 0.08), inset 0 1px 0 var(--glass-highlight);
+        cursor: grab;
+        touch-action: none;
+        transition: color .15s ease, background .15s ease;
+      }
+      .essential-handle:hover { color: var(--ink); }
+      .essential-handle:active { cursor: grabbing; }
+      .essential-handle:focus-visible,
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .essential-chevron {
+        width: 18px;
+        height: 18px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        transform: rotate(calc((1 - var(--open-progress)) * 180deg));
+      }
+
+      .essential-card {
+        position: relative;
+        isolation: isolate;
+        width: calc(100% - 30px);
+        max-height: min(620px, calc(100dvh - 24px));
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        border-radius: var(--radius);
+        border: 1px solid var(--glass-edge);
+        background: var(--glass);
+        backdrop-filter: blur(var(--glass-blur)) saturate(155%);
+        -moz-backdrop-filter: blur(var(--glass-blur)) saturate(155%);
+        box-shadow: var(--ambient-shadow), inset 0 1px 0 var(--glass-highlight);
+      }
+
+      .essential-header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 16px 16px 12px;
+      }
+      .essential-orb {
+        width: 36px;
+        height: 36px;
+        flex: 0 0 36px;
+        display: grid;
+        place-items: center;
+        overflow: visible;
+      }
+      .essential-orb img {
+        display: block;
+        width: 36px;
+        height: 36px;
+        min-width: 36px;
+        min-height: 36px;
+        object-fit: contain;
+        border: 0;
+        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.15));
+      }
+      .essential-brand {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        min-width: 0;
+      }
+      .essential-brand strong {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        line-height: 1.2;
+        color: var(--ink);
+      }
+      .essential-brand em {
+        padding: 2px 6px;
+        border-radius: 6px;
+        background: var(--control);
+        color: var(--muted);
+        font-size: 11px;
+        font-style: normal;
+        font-weight: 500;
+        line-height: 1.2;
+      }
+      .essential-icon-button {
+        margin-left: auto;
+        width: 32px;
+        height: 32px;
+        flex: 0 0 32px;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        border: 1px solid var(--glass-edge);
+        border-radius: var(--control-radius);
+        background: var(--control);
+        color: var(--secondary);
+        cursor: pointer;
+        transition: background .15s ease, color .15s ease;
+      }
+      .essential-icon-button:hover { background: var(--control-hover); color: var(--ink); }
+      .essential-icon-button svg {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .essential-settings {
+        margin: 0 16px 12px;
+        padding: 12px;
+        border-radius: var(--card-radius);
+        background: var(--surface);
+        border: 1px solid var(--glass-edge);
+      }
+      .essential-settings label {
+        display: grid;
+        gap: 6px;
+        color: var(--ink);
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .essential-key-input {
+        width: 100%;
+        border: 1px solid var(--glass-edge);
+        border-radius: 8px;
+        padding: 8px 10px;
+        background: var(--control);
+        color: var(--ink);
+        font-size: 12px;
+      }
+      .essential-settings button {
+        margin-top: 8px;
+        width: 100%;
+        height: 36px;
+        border: 0;
+        border-radius: 8px;
+        color: #ffffff;
+        background: var(--accent);
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        transition: filter .15s ease;
+      }
+      .essential-settings button:hover { filter: brightness(1.06); }
+      .essential-settings small {
+        display: block;
+        margin-top: 8px;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.45;
+      }
+
+      .essential-actions {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 8px;
+        padding: 0 16px 12px;
+      }
+      .essential-action-row {
+        display: grid;
+        grid-template-columns: 1fr 1.45fr;
+        gap: 8px;
+      }
+      .essential-action-row:has([data-action="answer"][hidden]) {
+        grid-template-columns: 1fr;
+      }
+
+      button {
+        position: relative;
+        touch-action: manipulation;
+        transform-origin: var(--touch-x, 50%) var(--touch-y, 50%);
+      }
+      button::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: inherit;
+        pointer-events: none;
+        opacity: 0;
+        background: radial-gradient(circle at var(--touch-x, 50%) var(--touch-y, 50%), rgba(255, 255, 255, 0.24), transparent 70%);
+        transition: opacity .15s ease;
+      }
+      button.is-pressed::after { opacity: 1; }
+
+      .essential-actions button {
+        min-height: 40px;
+        padding: 0 12px;
+        border-radius: var(--control-radius);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        white-space: nowrap;
+        transition: background .15s ease, color .15s ease, border-color .15s ease, filter .15s ease;
+      }
+      .essential-actions button:disabled { opacity: 0.55; cursor: wait; }
+      .essential-actions svg {
+        width: 16px;
+        height: 16px;
+        flex: 0 0 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .essential-primary {
+        border: 1px solid transparent;
+        color: #ffffff;
+        background: var(--accent);
+        box-shadow: 0 2px 6px rgba(15, 24, 19, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      }
+      .essential-primary:hover:not(:disabled) { filter: brightness(1.06); }
+
+      .essential-secondary {
+        border: 1px solid var(--glass-edge);
+        color: var(--ink);
+        background: var(--surface);
+        box-shadow: 0 1px 2px rgba(15, 24, 19, 0.04);
+      }
+      .essential-secondary:hover:not(:disabled) { background: var(--selected); border-color: rgba(20, 32, 24, 0.18); }
+
+      .essential-auto-mode {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-height: 38px;
+        padding: 6px 12px;
+        border: 1px solid var(--glass-edge);
+        border-radius: var(--control-radius);
+        color: var(--ink);
+        background: var(--control);
+        cursor: pointer;
+        transition: background .15s ease, border-color .15s ease;
+      }
+      .essential-auto-mode:hover { background: var(--control-hover); }
+      .essential-auto-mode:has(input:checked) {
+        background: var(--accent-soft);
+        border-color: rgba(191, 63, 34, 0.28);
+      }
+      .essential-auto-label {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+      }
+      .essential-auto-mode strong {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+      .essential-auto-mode small {
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--muted);
+      }
+      .essential-auto-mode:has(input:checked) strong { color: var(--accent-ink); }
+      .essential-auto-mode input {
+        position: absolute;
+        opacity: 0;
+        width: 34px;
+        height: 20px;
+        right: 12px;
+        margin: 0;
+        cursor: pointer;
+      }
+      .essential-auto-mode input:disabled { cursor: wait; }
+      .essential-switch {
+        position: relative;
+        width: 34px;
+        height: 20px;
+        flex: 0 0 34px;
+        border-radius: 999px;
+        background: rgba(20, 32, 24, 0.22);
+        transition: background .18s ease;
+      }
+      .essential-switch::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+        transition: transform .18s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .essential-auto-mode input:checked + .essential-switch { background: var(--accent); }
+      .essential-auto-mode input:checked + .essential-switch::after { transform: translateX(14px); }
+      .essential-auto-mode input:focus-visible + .essential-switch {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .essential-status {
+        margin: 0 16px 8px;
+        min-height: 18px;
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.4;
+      }
+      .essential-status::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        flex: 0 0 6px;
+        margin-top: 5px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+      .essential-status[data-kind="success"]::before { background: var(--success); }
+      .essential-status[data-kind="error"]::before { background: var(--error); }
+      .essential-status[data-kind="working"]::before { background: var(--accent); }
+
+      .essential-output {
+        margin: 0 16px;
+        padding: 14px;
+        min-height: 96px;
+        max-height: 280px;
+        flex: 1 1 auto;
+        overflow: auto;
+        border-radius: var(--card-radius);
+        border: 1px solid var(--glass-edge);
+        background: var(--surface);
+        color: var(--ink);
+        font-size: calc(13px * var(--text-scale));
+        line-height: 1.7;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        scrollbar-width: thin;
+        scrollbar-color: var(--glass-edge) transparent;
+      }
+      .essential-answer-line strong {
+        color: var(--accent-ink);
+        font-weight: 700;
+      }
+
+      footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 12px 16px 14px;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.2;
+      }
+      .essential-privacy {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      footer .essential-lock {
+        width: 13px;
+        height: 13px;
+        flex: 0 0 13px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      footer strong {
+        color: var(--secondary);
+        font-size: 11px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      [data-essential-picked="true"] {
+        outline: 2px solid var(--accent) !important;
+        outline-offset: 3px !important;
+        border-radius: 7px !important;
+        transition: outline-color .2s ease !important;
+      }
+
       @media (prefers-color-scheme: dark) {
-        :host { --glass:rgba(32,36,46,.68); --glass-edge:rgba(213,222,242,.19); --surface:rgba(20,24,33,.93); --ink:#eef1f8; --muted:#bdc6d8; --accent:#b7c5ff; --control:rgba(205,216,244,.08); --selected:rgba(189,205,255,.18); --ambient-shadow:0 12px 34px rgba(0,0,0,.23); }
-        .essential-primary { color:#fff; background:linear-gradient(120deg,#5266be,#6866b6); }
+        :host {
+          --glass: rgba(24, 22, 22, 0.86);
+          --glass-edge: rgba(255, 255, 255, 0.14);
+          --glass-highlight: rgba(255, 255, 255, 0.12);
+          --surface: rgba(17, 15, 15, 0.94);
+          --control: rgba(255, 255, 255, 0.075);
+          --control-hover: rgba(255, 255, 255, 0.13);
+          --selected: rgba(255, 255, 255, 0.16);
+          --ink: #f4f1f0;
+          --secondary: #cbc3c0;
+          --muted: #a69c98;
+          --accent: #c44224;
+          --accent-ink: #ff9478;
+          --accent-soft: rgba(255, 148, 120, 0.16);
+          --success: #4cc38a;
+          --error: #f06568;
+          --ambient-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+        }
+        .essential-secondary:hover:not(:disabled) { border-color: rgba(255, 255, 255, 0.24); }
+        .essential-auto-mode:has(input:checked) { border-color: rgba(255, 148, 120, 0.36); }
+        .essential-switch { background: rgba(255, 255, 255, 0.24); }
       }
-      @supports not (backdrop-filter:blur(1px)) { :host { --glass:rgba(240,246,242,.98); } }
-      @media (prefers-color-scheme: dark) { @supports not (backdrop-filter:blur(1px)) { :host { --glass:#282e3a; } } }
-      @media (prefers-reduced-transparency: reduce) { :host { --glass:#f0f5f1; --surface:#fff; --glass-blur:0px; } }
-      @media (prefers-color-scheme: dark) and (prefers-reduced-transparency: reduce) { :host { --glass:#243029; --surface:#151d19; } }
-      @media (forced-colors: active) { .essential-card,.essential-output,button { background:Canvas; color:CanvasText; border:1px solid CanvasText; } }
-      @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation:none!important; transition-duration:.01ms!important; } }
+
+      @supports not (backdrop-filter: blur(1px)) {
+        :host { --glass: rgba(246, 248, 247, 0.98); }
+      }
+      @media (prefers-color-scheme: dark) {
+        @supports not (backdrop-filter: blur(1px)) {
+          :host { --glass: #1a1d1c; }
+        }
+      }
+      @media (prefers-reduced-transparency: reduce) {
+        :host { --glass: #f6f8f7; --surface: #ffffff; --glass-blur: 0px; }
+      }
+      @media (prefers-color-scheme: dark) and (prefers-reduced-transparency: reduce) {
+        :host { --glass: #191c1b; --surface: #111312; }
+      }
+      @media (forced-colors: active) {
+        .essential-card, .essential-output, button {
+          background: Canvas;
+          color: CanvasText;
+          border: 1px solid CanvasText;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation: none !important;
+          transition-duration: .01ms !important;
+        }
+      }
     </style>`;
   }
 })();

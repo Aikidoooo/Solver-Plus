@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Solver Plus",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "description": "Classiとロイロノートのページを読み取り、AIが要点をわかりやすく解説します。",
   "permissions": ["storage", "scripting", "tabs", "webNavigation", "activeTab"],
   "host_permissions": [
@@ -31,19 +31,19 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["icons/essential.png"],
+      "resources": ["icons/solver-plus.png"],
       "matches": ["https://*.classi.jp/*", "https://loilonote.app/*"]
     }
   ],
   "icons": {
-    "48": "icons/essential.png",
-    "96": "icons/essential.png"
+    "48": "icons/solver-plus.png",
+    "96": "icons/solver-plus.png"
   },
   "action": {
     "default_title": "Solver Plusをこのページで表示",
     "default_icon": {
-      "48": "icons/essential.png",
-      "96": "icons/essential.png"
+      "48": "icons/solver-plus.png",
+      "96": "icons/solver-plus.png"
     }
   },
   "browser_specific_settings": {
